@@ -169,8 +169,8 @@ func TestModelListReconcile_ArtifactUnavailable(t *testing.T) {
 			tc.unavailable(t, c, artifact.Name, testNamespace)
 			reconcileModelOnce(t, r, model.Name)
 			updated := testutil.MustGet(t, c, model.Name, testNamespace, &v1alpha1.Model{})
-			assertModelCondition(t, updated, v1alpha1.ModelConditionReady, metav1.ConditionTrue, v1alpha1.ModelReasonReady)
-			assertModelCondition(t, updated, v1alpha1.ModelConditionArtifactReady, metav1.ConditionFalse, tc.wantReason)
+			wantReady{true, v1alpha1.ModelReasonReady}.assert(t, updated)
+			wantArtifactReady{false, tc.wantReason}.assert(t, updated)
 			reconcileModelListOnce(t, listReconciler)
 			expected := `{"object":"list","data":[{"id":"tiny","object":"model","owned_by":"arnir0"}]}`
 			if body := mustGetPolicyBody(t, listReconciler); body != expected {

@@ -5,7 +5,6 @@ package operator
 
 import (
 	"context"
-	"errors"
 	"slices"
 	"strings"
 	"testing"
@@ -15,12 +14,10 @@ import (
 	rbacv1 "k8s.io/api/rbac/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
-	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	inferencev1 "sigs.k8s.io/gateway-api-inference-extension/api/v1"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
@@ -31,24 +28,6 @@ import (
 	"github.com/thalamus-ai/provider-native/internal/operator/resources"
 	"github.com/thalamus-ai/provider-native/internal/operator/testutil"
 )
-
-const testNamespace = "default"
-const testGatewayName = "test-gateway"
-const testGatewayListener = "test-listener"
-const testRouterSAName = "thalamus-router"
-
-// reconcileModelOnce runs a single reconciliation for the named Model and fails
-// the test if Reconcile returns an error.
-func reconcileModelOnce(t *testing.T, r *ModelReconciler, name string) ctrl.Result {
-	t.Helper()
-	res, err := r.Reconcile(context.Background(), ctrl.Request{
-		Name: name, Namespace: testNamespace,
-	})
-	if err != nil {
-		t.Fatalf("Reconcile returned error: %v", err)
-	}
-	return res
-}
 
 // withDefaultArtifacts seeds a default ModelArtifact for every Model missing one.
 func withDefaultArtifacts(objs []client.Object) []client.Object {
@@ -84,22 +63,20 @@ func withDefaultArtifacts(objs []client.Object) []client.Object {
 	return objs
 }
 
-// newTestReconciler returns a ModelReconciler backed by a fake client seeded
-// with the given objects.
-func newTestReconciler(t *testing.T, objs ...client.Object) (*ModelReconciler, client.Client) {
-	t.Helper()
-	s := testutil.NewScheme(t)
-	c := fake.NewClientBuilder().WithScheme(s).
-		WithObjects(withDefaultArtifacts(objs)...).
-		WithStatusSubresource(&v1alpha1.Model{}, &v1alpha1.ModelArtifact{}, &appsv1.Deployment{}, &inferencev1.InferencePool{}, &gatewayv1.HTTPRoute{}).
-		Build()
-	return &ModelReconciler{Client: c, Scheme: s, APIReader: c, GatewayName: testGatewayName, ListenerName: testGatewayListener, RouterServiceAccountName: testRouterSAName}, c
-}
-
 func TestReconcile_NotFound(t *testing.T) {
 	s := testutil.NewScheme(t)
-	r := &ModelReconciler{Client: fake.NewClientBuilder().WithScheme(s).Build(), Scheme: s, GatewayName: testGatewayName, ListenerName: testGatewayListener, RouterServiceAccountName: testRouterSAName}
-	reconcileModelOnce(t, r, "missing")
+	r := &ModelReconciler{
+		Client:                   fake.NewClientBuilder().WithScheme(s).Build(),
+		Scheme:                   s,
+		GatewayName:              testGatewayName,
+		ListenerName:             testGatewayListener,
+		RouterServiceAccountName: testRouterSAName,
+	}
+
+	_, err := r.Reconcile(context.Background(), ctrl.Request{Name: "missing", Namespace: testNamespace})
+	if err != nil {
+		t.Fatalf("Reconcile returned error: %v", err)
+	}
 }
 
 func TestReconcile_Native(t *testing.T) {
@@ -299,16 +276,7 @@ func TestReconcile_ScaleToZero(t *testing.T) {
 	// Model CR should remain and be reported as not ready.
 	updated := &v1alpha1.Model{}
 	testutil.MustGet(t, c, "tiny-llm", testNamespace, updated)
-	cond := meta.FindStatusCondition(updated.Status.Conditions, string(v1alpha1.ModelConditionReady))
-	if cond == nil {
-		t.Fatal("Ready condition not found on model")
-	}
-	if cond.Status != metav1.ConditionFalse {
-		t.Errorf("Ready condition status:\ngot:  %q\nwant: %q", cond.Status, metav1.ConditionFalse)
-	}
-	if cond.Reason != string(v1alpha1.ModelReasonNoReplicasDesired) {
-		t.Errorf("Ready condition reason:\ngot:  %q\nwant: %q", cond.Reason, v1alpha1.ModelReasonNoReplicasDesired)
-	}
+	wantReady{false, v1alpha1.ModelReasonNoReplicasDesired}.assert(t, updated)
 }
 
 func TestReconcile_ScaleDownFromOne(t *testing.T) {
@@ -335,16 +303,7 @@ func TestReconcile_ScaleDownFromOne(t *testing.T) {
 
 	updated := &v1alpha1.Model{}
 	testutil.MustGet(t, c, "tiny-llm", testNamespace, updated)
-	cond := meta.FindStatusCondition(updated.Status.Conditions, string(v1alpha1.ModelConditionReady))
-	if cond == nil {
-		t.Fatal("Ready condition not found on model")
-	}
-	if cond.Status != metav1.ConditionFalse {
-		t.Errorf("Ready condition status:\ngot:  %q\nwant: %q", cond.Status, metav1.ConditionFalse)
-	}
-	if cond.Reason != string(v1alpha1.ModelReasonNoReplicasDesired) {
-		t.Errorf("Ready condition reason:\ngot:  %q\nwant: %q", cond.Reason, v1alpha1.ModelReasonNoReplicasDesired)
-	}
+	wantReady{false, v1alpha1.ModelReasonNoReplicasDesired}.assert(t, updated)
 }
 
 func TestReconcile_ScaleToZero_KeepsForeignOwnedObject(t *testing.T) {
@@ -367,12 +326,14 @@ func TestReconcile_ScaleToZero_KeepsForeignOwnedObject(t *testing.T) {
 
 	r, c := newTestReconciler(t, model, foreign)
 
-	_, err := r.Reconcile(context.Background(), ctrl.Request{
-		Name: "tiny-llm", Namespace: testNamespace,
-	})
+	_, err := r.Reconcile(context.Background(), ctrl.Request{Name: "tiny-llm", Namespace: testNamespace})
 	if err == nil {
 		t.Fatal("expected error for foreign-owned colliding resource, got nil")
 	}
+
+	updated := &v1alpha1.Model{}
+	testutil.MustGet(t, c, "tiny-llm", testNamespace, updated)
+	wantSynced{false, v1alpha1.ModelReasonReconcileError}.assert(t, updated)
 
 	// The foreign-owned deployment must not be deleted.
 	testutil.MustGet(t, c, "tiny-llm-engine", testNamespace, &appsv1.Deployment{})
@@ -435,38 +396,12 @@ func TestReconcile_PublishesIdentifiersOnlyWhenReady(t *testing.T) {
 	}
 }
 
-func conditionReason(model *v1alpha1.Model, conditionType v1alpha1.ModelConditionType) string {
-	cond := meta.FindStatusCondition(model.Status.Conditions, string(conditionType))
-	if cond == nil {
-		return ""
-	}
-	return cond.Reason
-}
-
-func readyConditionReason(model *v1alpha1.Model) string {
-	return conditionReason(model, v1alpha1.ModelConditionReady)
-}
-
 func conditionMessage(model *v1alpha1.Model, conditionType v1alpha1.ModelConditionType) string {
 	cond := meta.FindStatusCondition(model.Status.Conditions, string(conditionType))
 	if cond == nil {
 		return ""
 	}
 	return cond.Message
-}
-
-func assertModelCondition[R ~string](t *testing.T, model *v1alpha1.Model, conditionType v1alpha1.ModelConditionType, status metav1.ConditionStatus, reason R) {
-	t.Helper()
-	cond := meta.FindStatusCondition(model.Status.Conditions, string(conditionType))
-	if cond == nil {
-		t.Fatalf("%s condition not found on model", conditionType)
-	}
-	if cond.Status != status || cond.Reason != string(reason) {
-		t.Errorf("%s condition: status=%s reason=%s, want status=%s reason=%s", conditionType, cond.Status, cond.Reason, status, reason)
-	}
-	if cond.ObservedGeneration != model.Generation {
-		t.Errorf("%s observedGeneration: %d, want %d", conditionType, cond.ObservedGeneration, model.Generation)
-	}
 }
 
 func assertNativeChildrenDeleted(t *testing.T, c client.Client, model *v1alpha1.Model) {
@@ -531,8 +466,8 @@ func TestReconcile_WaitsForArtifactProtection(t *testing.T) {
 
 	updated := &v1alpha1.Model{}
 	testutil.MustGet(t, c, "tiny-llm", testNamespace, updated)
-	assertModelCondition(t, updated, v1alpha1.ModelConditionReady, metav1.ConditionFalse, v1alpha1.ModelReasonEngineNotReady)
-	assertModelCondition(t, updated, v1alpha1.ModelConditionArtifactReady, metav1.ConditionFalse, v1alpha1.ModelArtifactReasonNotReady)
+	wantReady{false, v1alpha1.ModelReasonEngineNotReady}.assert(t, updated)
+	wantArtifactReady{false, v1alpha1.ModelArtifactReasonNotReady}.assert(t, updated)
 
 	controllerutil.AddFinalizer(updatedArtifact, ModelArtifactFinalizer)
 	updatedArtifact.Status.Conditions = []metav1.Condition{{
@@ -546,8 +481,8 @@ func TestReconcile_WaitsForArtifactProtection(t *testing.T) {
 
 	testutil.MustGet(t, c, "tiny-llm-engine", testNamespace, &appsv1.Deployment{})
 	testutil.MustGet(t, c, "tiny-llm", testNamespace, updated)
-	assertModelCondition(t, updated, v1alpha1.ModelConditionReady, metav1.ConditionFalse, v1alpha1.ModelReasonEngineNotReady)
-	assertModelCondition(t, updated, v1alpha1.ModelConditionArtifactReady, metav1.ConditionTrue, v1alpha1.ModelArtifactReasonReady)
+	wantReady{false, v1alpha1.ModelReasonEngineNotReady}.assert(t, updated)
+	wantArtifactReady{true, v1alpha1.ModelArtifactReasonReady}.assert(t, updated)
 }
 
 func TestReconcile_WaitsForArtifactReady(t *testing.T) {
@@ -563,7 +498,7 @@ func TestReconcile_WaitsForArtifactReady(t *testing.T) {
 	testutil.MustNotGet(t, c, model.EngineName(), testNamespace, &appsv1.Deployment{})
 	updatedModel := &v1alpha1.Model{}
 	testutil.MustGet(t, c, model.Name, testNamespace, updatedModel)
-	assertModelCondition(t, updatedModel, v1alpha1.ModelConditionArtifactReady, metav1.ConditionFalse, v1alpha1.ModelArtifactReasonNotReady)
+	wantArtifactReady{false, v1alpha1.ModelArtifactReasonNotReady}.assert(t, updatedModel)
 
 	updatedArtifact := &v1alpha1.ModelArtifact{}
 	testutil.MustGet(t, c, artifact.Name, testNamespace, updatedArtifact)
@@ -597,8 +532,8 @@ func TestReconcile_MissingArtifact(t *testing.T) {
 
 	updated := &v1alpha1.Model{}
 	testutil.MustGet(t, c, "tiny-llm", testNamespace, updated)
-	assertModelCondition(t, updated, v1alpha1.ModelConditionReady, metav1.ConditionFalse, v1alpha1.ModelReasonEngineNotReady)
-	assertModelCondition(t, updated, v1alpha1.ModelConditionArtifactReady, metav1.ConditionFalse, v1alpha1.ModelArtifactReasonNotFound)
+	wantReady{false, v1alpha1.ModelReasonEngineNotReady}.assert(t, updated)
+	wantArtifactReady{false, v1alpha1.ModelArtifactReasonNotFound}.assert(t, updated)
 	if msg := conditionMessage(updated, v1alpha1.ModelConditionArtifactReady); !strings.Contains(msg, "recreate the artifact") || !strings.Contains(msg, "delete the Model") {
 		t.Errorf("ArtifactReady message should name the recovery options, got: %q", msg)
 	}
@@ -614,19 +549,11 @@ func TestReconcile_MissingArtifact(t *testing.T) {
 	reconcileModelOnce(t, r, "tiny-llm")
 	testutil.MustGet(t, c, "tiny-llm-engine", testNamespace, &appsv1.Deployment{})
 	testutil.MustGet(t, c, "tiny-llm", testNamespace, updated)
-	assertModelCondition(t, updated, v1alpha1.ModelConditionArtifactReady, metav1.ConditionTrue, v1alpha1.ModelArtifactReasonReady)
+	wantArtifactReady{true, v1alpha1.ModelArtifactReasonReady}.assert(t, updated)
 }
 
 func TestReconcile_MissingArtifact_KeepsServing(t *testing.T) {
-	model, artifact := testutil.Fixture("tiny-llm", testNamespace).Build()
-	r, c := newTestReconciler(t, model, artifact)
-
-	reconcileModelOnce(t, r, "tiny-llm")
-	markDeploymentReady(t, c, model.EngineName())
-	markDeploymentReady(t, c, model.EPPName())
-	markInferencePoolReady(t, c, model.EngineName())
-	markHTTPRouteReady(t, c, model.EngineName())
-	reconcileModelOnce(t, r, "tiny-llm")
+	model, artifact, r, c := newReadyDefaultModel(t)
 
 	removeArtifact(t, c, artifact.Name, testNamespace)
 	reconcileModelOnce(t, r, "tiny-llm")
@@ -635,8 +562,8 @@ func TestReconcile_MissingArtifact_KeepsServing(t *testing.T) {
 
 	updated := &v1alpha1.Model{}
 	testutil.MustGet(t, c, "tiny-llm", testNamespace, updated)
-	assertModelCondition(t, updated, v1alpha1.ModelConditionReady, metav1.ConditionTrue, v1alpha1.ModelReasonReady)
-	assertModelCondition(t, updated, v1alpha1.ModelConditionArtifactReady, metav1.ConditionFalse, v1alpha1.ModelArtifactReasonNotFound)
+	wantReady{true, v1alpha1.ModelReasonReady}.assert(t, updated)
+	wantArtifactReady{false, v1alpha1.ModelArtifactReasonNotFound}.assert(t, updated)
 	if !slices.Equal(updated.Status.Identifiers, model.Status.Identifiers) {
 		t.Errorf("identifiers after artifact removal: %v, want %v", updated.Status.Identifiers, model.Status.Identifiers)
 	}
@@ -646,24 +573,16 @@ func TestReconcile_MissingArtifact_KeepsServing(t *testing.T) {
 	})
 	reconcileModelOnce(t, r, model.Name)
 	testutil.MustGet(t, c, model.Name, testNamespace, updated)
-	assertModelCondition(t, updated, v1alpha1.ModelConditionReady, metav1.ConditionFalse, v1alpha1.ModelReasonEngineNotReady)
-	assertModelCondition(t, updated, v1alpha1.ModelConditionArtifactReady, metav1.ConditionFalse, v1alpha1.ModelArtifactReasonNotFound)
+	wantReady{false, v1alpha1.ModelReasonEngineNotReady}.assert(t, updated)
+	wantArtifactReady{false, v1alpha1.ModelArtifactReasonNotFound}.assert(t, updated)
 }
 
 func TestReconcile_MissingArtifact_DoesNotReportUnappliedChanges(t *testing.T) {
-	model, artifact := testutil.Fixture("tiny-llm", testNamespace).Build()
-	r, c := newTestReconciler(t, model, artifact)
-
-	reconcileModelOnce(t, r, "tiny-llm")
-	markDeploymentReady(t, c, model.EngineName())
-	markDeploymentReady(t, c, model.EPPName())
-	markInferencePoolReady(t, c, model.EngineName())
-	markHTTPRouteReady(t, c, model.EngineName())
-	reconcileModelOnce(t, r, "tiny-llm")
+	model, artifact, r, c := newReadyDefaultModel(t)
 
 	applied := &v1alpha1.Model{}
 	testutil.MustGet(t, c, model.Name, testNamespace, applied)
-	assertModelCondition(t, applied, v1alpha1.ModelConditionReady, metav1.ConditionTrue, v1alpha1.ModelReasonReady)
+	wantReady{true, v1alpha1.ModelReasonReady}.assert(t, applied)
 	appliedGeneration := meta.FindStatusCondition(applied.Status.Conditions, string(v1alpha1.ModelConditionReady)).ObservedGeneration
 	appliedIdentifiers := slices.Clone(applied.Status.Identifiers)
 
@@ -689,6 +608,8 @@ func TestReconcile_MissingArtifact_DoesNotReportUnappliedChanges(t *testing.T) {
 
 	updated = &v1alpha1.Model{}
 	testutil.MustGet(t, c, model.Name, testNamespace, updated)
+	// The condition must be stale: with the artifact gone the new generation is not applied
+	// wantReady.assert() will fail here, hence duplication
 	cond := meta.FindStatusCondition(updated.Status.Conditions, string(v1alpha1.ModelConditionReady))
 	if cond == nil {
 		t.Fatal("Ready condition not found")
@@ -703,51 +624,54 @@ func TestReconcile_MissingArtifact_DoesNotReportUnappliedChanges(t *testing.T) {
 	if updated.Generation <= cond.ObservedGeneration {
 		t.Errorf("test did not advance the generation: model=%d condition=%d", updated.Generation, cond.ObservedGeneration)
 	}
-	assertModelCondition(t, updated, v1alpha1.ModelConditionArtifactReady, metav1.ConditionFalse, v1alpha1.ModelArtifactReasonNotFound)
+	wantArtifactReady{false, v1alpha1.ModelArtifactReasonNotFound}.assert(t, updated)
 	if !slices.Equal(updated.Status.Identifiers, appliedIdentifiers) {
 		t.Errorf("identifiers after unapplied alias change: %v, want %v", updated.Status.Identifiers, appliedIdentifiers)
 	}
 }
 
-func TestReconcile_MissingArtifact_ScaleToZero(t *testing.T) {
-	model, artifact := testutil.Fixture("tiny-llm", testNamespace).Build()
-	r, c := newTestReconciler(t, model, artifact)
-
-	reconcileModelOnce(t, r, "tiny-llm")
-	testutil.MustGet(t, c, "tiny-llm-engine", testNamespace, &appsv1.Deployment{})
-	testutil.MustGet(t, c, "tiny-llm-epp", testNamespace, &appsv1.Deployment{})
-
-	removeArtifact(t, c, artifact.Name, testNamespace)
-
-	updatedModel := &v1alpha1.Model{}
-	testutil.MustGet(t, c, "tiny-llm", testNamespace, updatedModel)
-	updatedModel.Spec.Replicas = 0
-	if err := c.Update(context.Background(), updatedModel); err != nil {
-		t.Fatalf("update model replicas: %v", err)
+func TestReconcile_UnavailableArtifact_ScaleToZero(t *testing.T) {
+	cases := []struct {
+		name       string
+		prepare    func(*testing.T, client.Client, string, string)
+		wantReason v1alpha1.ModelArtifactReason
+	}{
+		{"artifact is missing", removeArtifact, v1alpha1.ModelArtifactReasonNotFound},
+		{"artifact is terminating", markArtifactTerminating, v1alpha1.ModelArtifactReasonTerminating},
 	}
 
-	reconcileModelOnce(t, r, "tiny-llm")
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			model, artifact := testutil.Fixture("tiny-llm", testNamespace).Build()
+			r, c := newTestReconciler(t, model, artifact)
 
-	assertNativeChildrenDeleted(t, c, model)
+			reconcileModelOnce(t, r, "tiny-llm")
+			testutil.MustGet(t, c, "tiny-llm-engine", testNamespace, &appsv1.Deployment{})
+			testutil.MustGet(t, c, "tiny-llm-epp", testNamespace, &appsv1.Deployment{})
 
-	updated := &v1alpha1.Model{}
-	testutil.MustGet(t, c, "tiny-llm", testNamespace, updated)
-	if reason := readyConditionReason(updated); reason != string(v1alpha1.ModelReasonNoReplicasDesired) {
-		t.Errorf("Ready reason:\ngot:  %q\nwant: %q", reason, v1alpha1.ModelReasonNoReplicasDesired)
+			tc.prepare(t, c, artifact.Name, testNamespace)
+
+			updatedModel := &v1alpha1.Model{}
+			testutil.MustGet(t, c, "tiny-llm", testNamespace, updatedModel)
+			updatedModel.Spec.Replicas = 0
+			if err := c.Update(context.Background(), updatedModel); err != nil {
+				t.Fatalf("update model replicas: %v", err)
+			}
+
+			reconcileModelOnce(t, r, "tiny-llm")
+
+			assertNativeChildrenDeleted(t, c, model)
+
+			updated := &v1alpha1.Model{}
+			testutil.MustGet(t, c, "tiny-llm", testNamespace, updated)
+			wantReady{false, v1alpha1.ModelReasonNoReplicasDesired}.assert(t, updated)
+			wantArtifactReady{false, tc.wantReason}.assert(t, updated)
+		})
 	}
-	assertModelCondition(t, updated, v1alpha1.ModelConditionArtifactReady, metav1.ConditionFalse, v1alpha1.ModelArtifactReasonNotFound)
 }
 
 func TestReconcile_TerminatingArtifact(t *testing.T) {
-	model, artifact := testutil.Fixture("tiny-llm", testNamespace).Build()
-	r, c := newTestReconciler(t, model, artifact)
-
-	reconcileModelOnce(t, r, "tiny-llm")
-	markDeploymentReady(t, c, model.EngineName())
-	markDeploymentReady(t, c, model.EPPName())
-	markInferencePoolReady(t, c, model.EngineName())
-	markHTTPRouteReady(t, c, model.EngineName())
-	reconcileModelOnce(t, r, "tiny-llm")
+	model, artifact, r, c := newReadyDefaultModel(t)
 
 	markArtifactTerminating(t, c, artifact.Name, testNamespace)
 	reconcileModelOnce(t, r, "tiny-llm")
@@ -757,8 +681,8 @@ func TestReconcile_TerminatingArtifact(t *testing.T) {
 
 	updated := &v1alpha1.Model{}
 	testutil.MustGet(t, c, "tiny-llm", testNamespace, updated)
-	assertModelCondition(t, updated, v1alpha1.ModelConditionReady, metav1.ConditionTrue, v1alpha1.ModelReasonReady)
-	assertModelCondition(t, updated, v1alpha1.ModelConditionArtifactReady, metav1.ConditionFalse, v1alpha1.ModelArtifactReasonTerminating)
+	wantReady{true, v1alpha1.ModelReasonReady}.assert(t, updated)
+	wantArtifactReady{false, v1alpha1.ModelArtifactReasonTerminating}.assert(t, updated)
 	if msg := conditionMessage(updated, v1alpha1.ModelConditionArtifactReady); strings.Contains(msg, "update spec.artifactRef") {
 		t.Errorf("ArtifactReady message must not suggest changing immutable artifactRef, got: %q", msg)
 	}
@@ -768,97 +692,8 @@ func TestReconcile_TerminatingArtifact(t *testing.T) {
 	)
 	reconcileModelOnce(t, r, model.Name)
 	testutil.MustGet(t, c, model.Name, testNamespace, updated)
-	assertModelCondition(t, updated, v1alpha1.ModelConditionReady, metav1.ConditionFalse, v1alpha1.ModelReasonHTTPRouteRejected)
-	assertModelCondition(t, updated, v1alpha1.ModelConditionArtifactReady, metav1.ConditionFalse, v1alpha1.ModelArtifactReasonTerminating)
-}
-
-func TestReconcile_TerminatingArtifact_ScaleToZero(t *testing.T) {
-	model, artifact := testutil.Fixture("tiny-llm", testNamespace).Build()
-	r, c := newTestReconciler(t, model, artifact)
-
-	reconcileModelOnce(t, r, "tiny-llm")
-
-	markArtifactTerminating(t, c, artifact.Name, testNamespace)
-
-	updatedModel := &v1alpha1.Model{}
-	testutil.MustGet(t, c, "tiny-llm", testNamespace, updatedModel)
-	updatedModel.Spec.Replicas = 0
-	if err := c.Update(context.Background(), updatedModel); err != nil {
-		t.Fatalf("update model replicas: %v", err)
-	}
-
-	reconcileModelOnce(t, r, "tiny-llm")
-
-	assertNativeChildrenDeleted(t, c, model)
-
-	updated := &v1alpha1.Model{}
-	testutil.MustGet(t, c, "tiny-llm", testNamespace, updated)
-	if reason := readyConditionReason(updated); reason != string(v1alpha1.ModelReasonNoReplicasDesired) {
-		t.Errorf("Ready reason:\ngot:  %q\nwant: %q", reason, v1alpha1.ModelReasonNoReplicasDesired)
-	}
-	assertModelCondition(t, updated, v1alpha1.ModelConditionArtifactReady, metav1.ConditionFalse, v1alpha1.ModelArtifactReasonTerminating)
-}
-
-func TestReconcile_ConditionErrors(t *testing.T) {
-	cases := []struct {
-		name               string
-		wantReadyStatus    metav1.ConditionStatus
-		wantReadyReason    v1alpha1.ModelReason
-		wantArtifactStatus metav1.ConditionStatus
-		wantArtifactReason v1alpha1.ModelArtifactReason
-	}{
-		// A failed artifact read leaves the previous status untouched.
-		{"artifact lookup", metav1.ConditionTrue, v1alpha1.ModelReasonReady, metav1.ConditionTrue, v1alpha1.ModelArtifactReasonReady},
-		{"apply", metav1.ConditionFalse, v1alpha1.ModelReasonReconcileError, metav1.ConditionTrue, v1alpha1.ModelArtifactReasonReady},
-		{"serving observation", metav1.ConditionFalse, v1alpha1.ModelReasonReconcileError, metav1.ConditionTrue, v1alpha1.ModelArtifactReasonReady},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			model := testutil.NewModel("tiny-llm", testNamespace)
-			model.Generation = 3
-			r, c := newTestReconciler(t, model)
-			reconcileModelOnce(t, r, model.Name)
-			markDeploymentReady(t, c, model.EngineName())
-			markDeploymentReady(t, c, model.EPPName())
-			markInferencePoolReady(t, c, model.EngineName())
-			markHTTPRouteReady(t, c, model.EngineName())
-			reconcileModelOnce(t, r, model.Name)
-
-			injectedErr := errors.New("API request failed")
-			failingClient := interceptor.NewClient(c.(client.WithWatch), interceptor.Funcs{
-				Get: func(ctx context.Context, underlying client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-					if _, ok := obj.(*v1alpha1.ModelArtifact); ok && tc.name == "artifact lookup" {
-						return injectedErr
-					}
-					if _, ok := obj.(*appsv1.Deployment); ok && tc.name == "serving observation" {
-						return injectedErr
-					}
-					return underlying.Get(ctx, key, obj, opts...)
-				},
-				Apply: func(ctx context.Context, underlying client.WithWatch, obj runtime.ApplyConfiguration, opts ...client.ApplyOption) error {
-					if tc.name == "apply" {
-						return injectedErr
-					}
-					return underlying.Apply(ctx, obj, opts...)
-				},
-			})
-			r.Client = failingClient
-			r.APIReader = failingClient
-			if _, err := r.Reconcile(context.Background(), ctrl.Request{Name: model.Name, Namespace: testNamespace}); !errors.Is(err, injectedErr) {
-				t.Fatalf("Reconcile error: %v, want %v", err, injectedErr)
-			}
-			updated := testutil.MustGet(t, c, model.Name, testNamespace, &v1alpha1.Model{})
-			assertModelCondition(t, updated, v1alpha1.ModelConditionReady, tc.wantReadyStatus, tc.wantReadyReason)
-			assertModelCondition(t, updated, v1alpha1.ModelConditionArtifactReady, tc.wantArtifactStatus, tc.wantArtifactReason)
-
-			r.Client = c
-			r.APIReader = c
-			reconcileModelOnce(t, r, model.Name)
-			testutil.MustGet(t, c, model.Name, testNamespace, updated)
-			assertModelCondition(t, updated, v1alpha1.ModelConditionReady, metav1.ConditionTrue, v1alpha1.ModelReasonReady)
-			assertModelCondition(t, updated, v1alpha1.ModelConditionArtifactReady, metav1.ConditionTrue, v1alpha1.ModelArtifactReasonReady)
-		})
-	}
+	wantReady{false, v1alpha1.ModelReasonHTTPRouteRejected}.assert(t, updated)
+	wantArtifactReady{false, v1alpha1.ModelArtifactReasonTerminating}.assert(t, updated)
 }
 
 func TestReconcile_NativeWithDraft(t *testing.T) {

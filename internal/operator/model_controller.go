@@ -49,12 +49,13 @@ func (r *ModelReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl
 		return ctrl.Result{}, err
 	}
 
+	before := model.DeepCopy()
+
 	artifact, err := getObject(ctx, r.APIReader, model.Namespace, model.Spec.ArtifactRef.Name, &v1alpha1.ModelArtifact{})
 	if err != nil {
-		return ctrl.Result{}, err
+		return r.setSyncedOnError(ctx, err, before, model)
 	}
 
-	before := model.DeepCopy()
 	identifiers := modelIdentifiers(model, artifact)
 	usable := isArtifactUsable(artifact) || model.Spec.Replicas == 0
 	var applyErr error
@@ -62,46 +63,52 @@ func (r *ModelReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl
 		applyErr = r.apply(ctx, model, artifact, identifiers)
 	}
 
-	serving, observeErr := r.syncModelStatus(ctx, model, identifiers)
-
-	reconcileErr := errors.Join(applyErr, observeErr)
-	if reconcileErr != nil {
-		reconcileErr = fmt.Errorf("reconcile model %s: %w", client.ObjectKeyFromObject(model), reconcileErr)
+	ready, observeErr := r.syncModelStatus(ctx, model, identifiers)
+	if err = errors.Join(applyErr, observeErr); err != nil {
+		return r.setSyncedOnError(ctx, err, before, model)
 	}
-
-	status := *before.Status.DeepCopy()
-	// Publish identifiers only once routing serves them.
-	switch {
-	case serving.Status == metav1.ConditionTrue:
-		status.Identifiers = identifiers
-	case model.Spec.Replicas == 0:
-		status.Identifiers = nil
-	}
-	meta.SetStatusCondition(&status.Conditions, artifactReadyCondition(model, artifact))
-
-	ready := serving
 	if !usable {
 		ready.ObservedGeneration = lastAppliedGeneration(before.Status.Conditions)
 	}
-	if reconcileErr != nil {
-		ready = modelCondition(model, v1alpha1.ModelConditionReady, metav1.ConditionFalse,
-			v1alpha1.ModelReasonReconcileError, reconcileErr.Error())
-	}
-	meta.SetStatusCondition(&status.Conditions, ready)
-	model.Status = status
 
-	var patchErr error
-	statusPatched, err := patchStatusIfChanged(ctx, r.Client, before, model)
+	publishIdentifiers(model, ready.Status, identifiers)
+	meta.SetStatusCondition(&model.Status.Conditions, ready)
+	meta.SetStatusCondition(&model.Status.Conditions, artifactReadyCondition(model, artifact))
+	model.SetSynced(metav1.ConditionTrue, v1alpha1.ModelReasonReconcileSuccess, "latest reconciliation succeeded")
+
+	log.FromContext(ctx).V(levelDebug).
+		Info("reconciled model", "namespace", model.Namespace, "name", model.Name, "conditions", model.Status.Conditions)
+	return ctrl.Result{}, r.patchModelStatus(ctx, before, model)
+}
+
+func (r *ModelReconciler) patchModelStatus(
+	ctx context.Context, before, model *v1alpha1.Model,
+) error {
+
+	changed, err := patchStatusIfChanged(ctx, r.Client, before, model)
 	if err != nil {
-		patchErr = err
+		return err
 	}
-	if statusPatched {
+	if changed {
 		log.FromContext(ctx).V(levelInfo).Info("model status changed",
 			"namespace", model.Namespace, "name", model.Name, "conditions", model.Status.Conditions)
 	}
-	log.FromContext(ctx).V(levelDebug).Info("reconciled model",
-		"namespace", model.Namespace, "name", model.Name, "conditions", model.Status.Conditions)
-	return ctrl.Result{}, errors.Join(reconcileErr, patchErr)
+	return nil
+}
+
+func (r *ModelReconciler) setSyncedOnError(ctx context.Context, err error, before, after *v1alpha1.Model) (ctrl.Result, error) {
+	err = fmt.Errorf("reconcile model %s: %w", client.ObjectKeyFromObject(after), err)
+	after.SetSynced(metav1.ConditionFalse, v1alpha1.ModelReasonReconcileError, err.Error())
+	return ctrl.Result{}, errors.Join(err, r.patchModelStatus(ctx, before, after))
+}
+
+func publishIdentifiers(model *v1alpha1.Model, ready metav1.ConditionStatus, identifiers []v1alpha1.Identifier) {
+	switch {
+	case ready == metav1.ConditionTrue:
+		model.Status.Identifiers = identifiers
+	case model.Spec.Replicas == 0:
+		model.Status.Identifiers = nil
+	}
 }
 
 func modelIdentifiers(model *v1alpha1.Model, artifact *v1alpha1.ModelArtifact) []v1alpha1.Identifier {
@@ -150,7 +157,8 @@ func (r *ModelReconciler) apply(ctx context.Context, model *v1alpha1.Model, arti
 
 	if model.Spec.Replicas == 0 {
 		// Delete in reverse order so consumers are removed before their dependencies.
-		log.FromContext(ctx).V(levelDebug).Info("deleting owned resources", "namespace", model.Namespace, "name", model.Name, "resources", len(objs))
+		log.FromContext(ctx).V(levelDebug).
+			Info("deleting owned resources", "namespace", model.Namespace, "name", model.Name, "resources", len(objs))
 		for _, obj := range slices.Backward(objs) {
 			if err := r.deleteOwned(ctx, model, obj); err != nil {
 				return err
