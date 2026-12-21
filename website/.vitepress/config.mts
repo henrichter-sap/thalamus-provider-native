@@ -108,6 +108,7 @@ export default {
         text: 'Releases',
         collapsed: true,
         items: [
+          { text: 'v0.3.0', link: '/releases/v0.3.0' },
           { text: 'v0.2.0', link: '/releases/v0.2.0' },
         ],
       },
