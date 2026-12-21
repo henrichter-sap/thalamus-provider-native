@@ -252,6 +252,7 @@ jobs:
             crd/gateways.gateway.networking.k8s.io \
             crd/httproutes.gateway.networking.k8s.io \
             crd/inferencepools.inference.networking.k8s.io \
+            crd/agentgatewaybackends.agentgateway.dev \
             crd/agentgatewaypolicies.agentgateway.dev \
             crd/models.thalamus.cloud \
             crd/modelartifacts.thalamus.cloud
@@ -268,12 +269,9 @@ jobs:
             exit 1
           fi
 
-      - name: Create inference gateway
+      - name: Create and wait for Gateway
         run: |
           kubectl apply -f ${{ github.workspace }}/examples/gateway.yaml
-
-      - name: Wait for Gateway
-        run: |
           kubectl wait gateway/inference-gateway \
             --namespace thalamus \
             --for=condition=Programmed=True \
@@ -371,30 +369,35 @@ jobs:
             --timeout=600s \
             --set operator.image.tag="${IMAGE_TAG}"
 
-      - name: Create inference gateway
+      - name: Create, wait and forward Gateway
         run: |
           kubectl apply -f ${{ github.workspace }}/examples/gateway.yaml
-
-      - name: Wait for Gateway
-        run: |
           kubectl wait gateway/inference-gateway \
             --namespace thalamus \
             --for=condition=Programmed=True \
             --timeout=120s
+          kubectl wait pod \
+            --namespace thalamus \
+            --selector=gateway.networking.k8s.io/gateway-name=inference-gateway \
+            --for=condition=Ready \
+            --timeout=120s
+          kubectl port-forward svc/inference-gateway \
+            8080:80 --namespace thalamus &
+          sleep 3
 
-      - name: Apply Artifact and Model
+      - name: Apply Artifact and wait for readiness
         run: |
-          kubectl apply -f ${{ github.workspace }}/${{ matrix.example }}
-
-      - name: Wait for artifact readiness
-        run: |
+          yq 'select(.kind != "Model")' "${{ github.workspace }}/${{ matrix.example }}" \
+            | kubectl apply -f -
           kubectl wait modelartifact/${{ matrix.model_name }} \
             --namespace thalamus \
             --for=condition=Ready \
             --timeout=600s
 
-      - name: Wait for Model readiness
+      - name: Apply Model and wait for readiness
         run: |
+          yq 'select(.kind == "Model")' "${{ github.workspace }}/${{ matrix.example }}" \
+            | kubectl apply -f -
           kubectl wait model/${{ matrix.model_name }} \
             --namespace thalamus \
             --for=condition=Ready \
@@ -409,12 +412,6 @@ jobs:
             --field-selector=status.phase=Running -o name | head -1)" \
             | grep -F "SpeculativeConfig(method='draft_model'" \
             || { echo "FAIL: draft model not active in engine logs"; exit 1; }
-
-      - name: Port-forward Gateway
-        run: |
-          kubectl port-forward svc/inference-gateway \
-            8080:80 --namespace thalamus &
-          sleep 3
 
       - name: Run e2e validation
         env:
