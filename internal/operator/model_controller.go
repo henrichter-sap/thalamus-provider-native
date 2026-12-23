@@ -56,24 +56,31 @@ func (r *ModelReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl
 		return r.setSyncedOnError(ctx, err, before, model)
 	}
 
-	identifiers := modelIdentifiers(model, artifact)
-	usable := isArtifactUsable(artifact) || model.Spec.Replicas == 0
+	artifactCondition := artifactReadyCondition(model, artifact)
+	identifiers := model.Status.Identifiers
+	observedGeneration := model.Generation
 	var applyErr error
-	if usable {
-		applyErr = r.apply(ctx, model, artifact, identifiers)
+
+	switch {
+	case model.Spec.Replicas == 0:
+		identifiers = nil
+		applyErr = r.deleteServingStack(ctx, model)
+	case artifactCondition.Status == metav1.ConditionTrue:
+		identifiers = v1alpha1.Identifiers(model.Spec.Aliases, artifact.BaseModelID())
+		applyErr = r.applyServingStack(ctx, model, artifact, identifiers)
+	default:
+		observedGeneration = lastAppliedGeneration(before.Status.Conditions)
 	}
 
 	ready, observeErr := r.syncModelStatus(ctx, model, identifiers)
 	if err = errors.Join(applyErr, observeErr); err != nil {
 		return r.setSyncedOnError(ctx, err, before, model)
 	}
-	if !usable {
-		ready.ObservedGeneration = lastAppliedGeneration(before.Status.Conditions)
-	}
+	ready.ObservedGeneration = observedGeneration
 
 	publishIdentifiers(model, ready.Status, identifiers)
 	meta.SetStatusCondition(&model.Status.Conditions, ready)
-	meta.SetStatusCondition(&model.Status.Conditions, artifactReadyCondition(model, artifact))
+	meta.SetStatusCondition(&model.Status.Conditions, artifactCondition)
 	model.SetSynced(metav1.ConditionTrue, v1alpha1.ModelReasonReconcileSuccess, "latest reconciliation succeeded")
 
 	log.FromContext(ctx).V(levelDebug).
@@ -111,24 +118,8 @@ func publishIdentifiers(model *v1alpha1.Model, ready metav1.ConditionStatus, ide
 	}
 }
 
-func modelIdentifiers(model *v1alpha1.Model, artifact *v1alpha1.ModelArtifact) []v1alpha1.Identifier {
-	if isArtifactUsable(artifact) {
-		return v1alpha1.Identifiers(model.Spec.Aliases, artifact.BaseModelID())
-	}
-	if model.Spec.Replicas > 0 {
-		return model.Status.Identifiers
-	}
-	return nil
-}
-
-func isArtifactUsable(artifact *v1alpha1.ModelArtifact) bool {
-	return artifact != nil &&
-		artifact.GetDeletionTimestamp() == nil &&
-		artifact.IsReady()
-}
-
-// apply creates, updates, or deletes all child resources for the model.
-func (r *ModelReconciler) apply(ctx context.Context, model *v1alpha1.Model, artifact *v1alpha1.ModelArtifact, identifiers []v1alpha1.Identifier) error {
+// applyServingStack applies the model's child resources.
+func (r *ModelReconciler) applyServingStack(ctx context.Context, model *v1alpha1.Model, artifact *v1alpha1.ModelArtifact, identifiers []v1alpha1.Identifier) error {
 	engineDeployment, err := resources.BuildEngineDeployment(model, artifact)
 	if err != nil {
 		return fmt.Errorf("build engine deployment: %w", err)
@@ -155,20 +146,34 @@ func (r *ModelReconciler) apply(ctx context.Context, model *v1alpha1.Model, arti
 		resources.BuildEPPService(model),
 	)
 
-	if model.Spec.Replicas == 0 {
-		// Delete in reverse order so consumers are removed before their dependencies.
-		log.FromContext(ctx).V(levelDebug).
-			Info("deleting owned resources", "namespace", model.Namespace, "name", model.Name, "resources", len(objs))
-		for _, obj := range slices.Backward(objs) {
-			if err := deleteOwned(ctx, r.Client, model, obj); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-
 	for _, obj := range objs {
 		if err := applyOwned(ctx, r.Client, r.Scheme, model, obj); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// deleteServingStack deletes the model's child resources.
+func (r *ModelReconciler) deleteServingStack(ctx context.Context, model *v1alpha1.Model) error {
+	objectMeta := func(name string) metav1.ObjectMeta {
+		return metav1.ObjectMeta{Name: name, Namespace: model.Namespace}
+	}
+	objs := []client.Object{
+		&appsv1.Deployment{ObjectMeta: objectMeta(model.EngineName())},
+		&corev1.Service{ObjectMeta: objectMeta(model.EngineName())},
+		&inferencev1.InferencePool{ObjectMeta: objectMeta(model.EngineName())},
+		&agentgatewayv1alpha1.AgentgatewayBackend{ObjectMeta: objectMeta(model.Name)},
+		&gatewayv1.HTTPRoute{ObjectMeta: objectMeta(model.EngineName())},
+		&corev1.ConfigMap{ObjectMeta: objectMeta(model.EPPName())},
+		&appsv1.Deployment{ObjectMeta: objectMeta(model.EPPName())},
+		&corev1.Service{ObjectMeta: objectMeta(model.EPPName())},
+	}
+
+	log.FromContext(ctx).V(levelDebug).
+		Info("deleting owned resources", "namespace", model.Namespace, "name", model.Name, "resources", len(objs))
+	for _, obj := range slices.Backward(objs) {
+		if err := deleteOwned(ctx, r.Client, model, obj); err != nil {
 			return err
 		}
 	}
